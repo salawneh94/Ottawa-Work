@@ -6,6 +6,27 @@ public enum LegendSizePreset { Compact, Standard, Large }
 
 public record LegendValueRow(string Value, int Count, Color Color);
 
+/// <summary>One entry of a Revit color scheme (Edit Color Scheme dialog): the value it colors, as shown
+/// in that dialog, and its color.</summary>
+public record LegendSchemeEntry(string Caption, string Value, Color Color, bool IsVisible);
+
+/// <summary>A Revit color scheme (ColorFillScheme) defined for a category — the colors a plan's color
+/// fill already uses, so a legend can match them exactly.</summary>
+public record LegendScheme(ElementId Id, string Name, string Title, string ParameterName, bool IsByRange, List<LegendSchemeEntry> Entries)
+{
+    /// <summary>The entry for a scanned value — matched on the dialog's caption first, then the raw
+    /// value, ignoring case and surrounding spaces. Null if the scheme doesn't list the value.</summary>
+    public (int Index, LegendSchemeEntry Entry)? Find(string value)
+    {
+        var key = value.Trim();
+        for (var i = 0; i < Entries.Count; i++)
+            if (string.Equals(Entries[i].Caption.Trim(), key, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(Entries[i].Value.Trim(), key, StringComparison.OrdinalIgnoreCase))
+                return (i, Entries[i]);
+        return null;
+    }
+}
+
 public record LegendStyleOptions(
     string Title,
     double TextSizeMm,
@@ -87,6 +108,67 @@ public static class LegendBuilderEngine
         }
 
         return counts.OrderBy(kv => kv.Key).Select(kv => (kv.Key, kv.Value)).ToList();
+    }
+
+    /// <summary>Every color scheme defined for the category, with its entries in the order the Edit
+    /// Color Scheme dialog lists them. Confirmed live (user-reported): the legend could only use this
+    /// tool's own palette, so a legend for a plan colored by an existing scheme (Rooms by
+    /// OMC_Beschreibung: Lager, Produktion...) came out in different colors than the plan.</summary>
+    public static List<LegendScheme> ColorSchemes(Document doc, Category category)
+    {
+        var result = new List<LegendScheme>();
+        foreach (var scheme in new FilteredElementCollector(doc).OfClass(typeof(ColorFillScheme)).Cast<ColorFillScheme>())
+        {
+            try
+            {
+                if (scheme.CategoryId != category.Id) continue;
+                var entries = scheme.GetEntries()
+                    .Where(e => e.Color is { IsValid: true })
+                    .Select(e => new LegendSchemeEntry(e.Caption ?? "", EntryValue(doc, e), new Color(e.Color.Red, e.Color.Green, e.Color.Blue), e.IsVisible))
+                    .ToList();
+                result.Add(new LegendScheme(scheme.Id, scheme.Name, scheme.Title ?? "", ParameterName(doc, scheme.ParameterDefinition), scheme.IsByRange, entries));
+            }
+            catch (Exception) { /* a scheme Revit can't read is left out, not fatal */ }
+        }
+        return result.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static string EntryValue(Document doc, ColorFillSchemeEntry entry)
+    {
+        try
+        {
+            return entry.StorageType switch
+            {
+                StorageType.String => entry.GetStringValue() ?? "",
+                StorageType.ElementId => doc.GetElement(entry.GetElementIdValue())?.Name ?? "",
+                _ => entry.Caption ?? "",
+            };
+        }
+        catch (Exception) { return entry.Caption ?? ""; }
+    }
+
+    /// <summary>The parameter a scheme colors by, named the way Revit shows it — built-in parameters
+    /// have negative ids, project/shared ones are ParameterElements.</summary>
+    private static string ParameterName(Document doc, ElementId id)
+    {
+        try
+        {
+            if (id.Value < 0) return LabelUtils.GetLabelFor((BuiltInParameter)id.Value);
+            return (doc.GetElement(id) as ParameterElement)?.GetDefinition()?.Name ?? "";
+        }
+        catch (Exception) { return ""; }
+    }
+
+    /// <summary>The scheme the view currently colors this category with, if any.</summary>
+    public static ElementId? ActiveSchemeId(View? view, Category category)
+    {
+        try
+        {
+            if (view is null || !view.SupportedColorFillCategoryIds().Contains(category.Id)) return null;
+            var id = view.GetColorFillSchemeId(category.Id);
+            return id == ElementId.InvalidElementId ? null : id;
+        }
+        catch (Exception) { return null; }
     }
 
     public static (double SwatchMm, double RowMm, double TextMm, double PaddingMm) SizePreset(LegendSizePreset preset) => preset switch
