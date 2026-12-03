@@ -59,19 +59,33 @@ public record LegendStyleOptions(
 /// </summary>
 public static class LegendBuilderEngine
 {
+    /// <summary>Every parameter name found on the category's elements AND their types. Confirmed live
+    /// (user-reported): a wall legend by "Beschreibung" (a type parameter, shown under Type Properties)
+    /// was impossible, because this only read the first placed element's own parameters — so type
+    /// parameters (Beschreibung, Typenkommentare, Typenmarkierung...) never appeared, and neither did
+    /// parameters that only some families carry. It now samples one placed element per type plus every
+    /// type of the category. ScanValues already reads a value off the type when the element itself
+    /// doesn't have it.</summary>
     public static List<string> ParameterNames(Document doc, Category category)
     {
-        var sample = new FilteredElementCollector(doc)
-            .OfCategoryId(category.Id)
-            .WhereElementIsNotElementType()
-            .FirstOrDefault();
-        if (sample is null) return new List<string>();
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        void Add(Element element)
+        {
+            foreach (Parameter parameter in element.Parameters)
+                if (parameter.Definition?.Name is { Length: > 0 } name) names.Add(name);
+        }
 
-        return sample.Parameters.Cast<Parameter>()
-            .Select(p => p.Definition.Name)
-            .Distinct()
-            .OrderBy(n => n)
-            .ToList();
+        var seenTypes = new HashSet<ElementId>();
+        foreach (var element in new FilteredElementCollector(doc).OfCategoryId(category.Id).WhereElementIsNotElementType())
+        {
+            if (!seenTypes.Add(element.GetTypeId())) continue;
+            Add(element);
+            if (doc.GetElement(element.GetTypeId()) is ElementType type) Add(type);
+        }
+        foreach (var type in new FilteredElementCollector(doc).OfCategoryId(category.Id).WhereElementIsElementType())
+            if (!seenTypes.Contains(type.Id)) Add(type);
+
+        return names.OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase).ToList();
     }
 
     /// <summary>Groups by the parameter's display text, falling back to the element's own TYPE if the
@@ -80,17 +94,24 @@ public static class LegendBuilderEngine
     /// hollow placeholder even though the type's own same-named parameter has the real value.</summary>
     private static string ResolveValue(Element element, string parameterName)
     {
-        var display = element.LookupParameter(parameterName)?.AsValueString();
+        var display = DisplayText(element.LookupParameter(parameterName));
         if (!string.IsNullOrWhiteSpace(display)) return display;
 
         if (element.Document.GetElement(element.GetTypeId()) is { } typeElement)
         {
-            display = typeElement.LookupParameter(parameterName)?.AsValueString();
+            display = DisplayText(typeElement.LookupParameter(parameterName));
             if (!string.IsNullOrWhiteSpace(display)) return display;
         }
 
         return "";
     }
+
+    /// <summary>Text parameters read with AsString — AsValueString is meant for values with units and
+    /// isn't guaranteed to return a plain text value.</summary>
+    private static string? DisplayText(Parameter? parameter) =>
+        parameter is null ? null
+        : parameter.StorageType == StorageType.String ? parameter.AsString()
+        : parameter.AsValueString();
 
     public static List<(string Value, int Count)> ScanValues(Document doc, Category category, string parameterName)
     {
